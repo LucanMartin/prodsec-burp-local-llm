@@ -1,6 +1,8 @@
 # Atlas AI Pro - Advanced Security Analysis for Burp Suite
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](https://github.com/your-username/atlas-ai-pro)
+> **Original project:** This repository is based on [Atlas-AI](https://github.com/DIABL0-SEC/Atlas-AI) by DIABL0-SEC. Advanced Security Analysis for Burp Suite.
+
+[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](https://github.com/Tricentis-DevSecOps/prodsec-burp-local-llm)
 [![Burp Suite](https://img.shields.io/badge/Burp%20Suite-Professional%202025.x-orange.svg)](https://portswigger.net/burp)
 [![Python](https://img.shields.io/badge/python-Jython-yellow.svg)](https://www.jython.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
