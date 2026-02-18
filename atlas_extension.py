@@ -21,6 +21,8 @@ from atlas_scanner_tab import AtlasScannerTab
 from atlas_scanner_findings_tab import AtlasScannerFindingsTab
 from atlas_adapters import OpenAIAdapter, LocalLLMAdapter
 from atlas_config import AtlasConfig
+from atlas_util import make_cache_key, LRUCache, WorkerPool, build_http_analysis_text, format_analysis_result_text
+from atlas_prompts import AtlasPrompts
 
 class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorTabFactory, IScannerListener):
     """Main Atlas AI Extension class."""
@@ -47,10 +49,13 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
         self._current_adapter = None
         self._ui_builder = AtlasUIBuilder(self)
         
-        # Cache for AI responses (with size limit)
-        self._response_cache = {}
-        self._cache_lock = threading.Lock()
+        # Cache for AI responses (LRU, thread-safe clear)
         self._max_cache_size = 100
+        self._response_cache = LRUCache(max_size=self._max_cache_size)
+        self._cache_lock = threading.Lock()
+        
+        # Bounded worker pool for analysis tasks (avoids unbounded thread creation)
+        self._worker_pool = WorkerPool(num_workers=3, queue_maxsize=20)
         
         # Store pending selection analysis
         self._pending_selection_analysis = None
@@ -161,6 +166,17 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
                     self.extender.analyze_in_tab(self.invocation, "payloads")
             payload_item.addActionListener(PayloadAction(self, invocation))
             menu_items.add(payload_item)
+            
+            # Custom analysis (user-defined instruction, e.g. "try to detect SQL blind injection")
+            custom_item = JMenuItem("Atlas AI: Custom analysis")
+            class CustomAction(ActionListener):
+                def __init__(self, ext, inv):
+                    self.extender = ext
+                    self.invocation = inv
+                def actionPerformed(self, event):
+                    self.extender.custom_analysis(self.invocation)
+            custom_item.addActionListener(CustomAction(self, invocation))
+            menu_items.add(custom_item)
         
         # Scanner results context or Target tab with issues
         if context in [IContextMenuInvocation.CONTEXT_SCANNER_RESULTS, 
@@ -290,15 +306,16 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
         
         def test():
             try:
-                from atlas_prompts import AtlasPrompts
                 response = self._current_adapter.send_message(AtlasPrompts.CONNECTION_TEST)
                 self._log_to_ui("SUCCESS: " + response)
             except Exception as e:
                 self._log_to_ui("ERROR: Connection failed - " + str(e))
         
-        thread = threading.Thread(target=test)
-        thread.daemon = True
-        thread.start()
+        self.submit_task(test)
+    
+    def submit_task(self, callable_task):
+        """Submit a task to the bounded worker pool (replaces per-request thread creation)."""
+        self._worker_pool.submit(callable_task)
     
     def analyze_message(self, request_bytes, response_bytes, service, analysis_type="request"):
         """Analyze HTTP message and return result."""
@@ -306,16 +323,13 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
             return "Atlas AI not configured. Please configure API settings."
         
         try:
-            # Build cache key using SHA256 for better collision resistance
-            import hashlib
-            cache_content = str(request_bytes) + str(response_bytes) + analysis_type
-            cache_key = hashlib.sha256(cache_content.encode('utf-8')).hexdigest()
-            
-            # Check cache (skip cache for payloads to allow regeneration)
+            # Skip cache (and key computation) for payloads to allow regeneration
             if analysis_type != "payloads":
+                cache_key = make_cache_key(request_bytes, response_bytes, analysis_type, fingerprint=True)
                 with self._cache_lock:
-                    if cache_key in self._response_cache:
-                        return self._response_cache[cache_key]
+                    cached = self._response_cache.get(cache_key)
+                    if cached is not None:
+                        return cached
             
             # Build analysis based on type
             if analysis_type == "request":
@@ -339,15 +353,11 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
             # Format result
             result = self._format_analysis_result(ai_response, service, analysis_type)
             
-            # Cache result with size limit (skip caching for payloads)
+            # Cache result (LRU eviction; skip caching for payloads)
             if analysis_type != "payloads":
+                cache_key = make_cache_key(request_bytes, response_bytes, analysis_type, fingerprint=True)
                 with self._cache_lock:
-                    self._response_cache[cache_key] = result
-                    # Remove oldest entries if cache is too large
-                    if len(self._response_cache) > self._max_cache_size:
-                        # Remove the first (oldest) item
-                        oldest_key = next(iter(self._response_cache))
-                        del self._response_cache[oldest_key]
+                    self._response_cache.set(cache_key, result)
             
             return result
             
@@ -360,99 +370,79 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
             return "Error during analysis: " + error_msg
     
     def _build_http_analysis(self, request_bytes, response_bytes, service):
-        """Build HTTP analysis text."""
-        analysis = ""
-        
-        # Analyze request
-        if request_bytes:
-            request_info = self._helpers.analyzeRequest(service, request_bytes)
-            url = str(request_info.getUrl())
-            method = request_info.getMethod()
-            headers = request_info.getHeaders()
-            
-            analysis += "=== REQUEST ===\n"
-            analysis += "URL: " + url + "\n"
-            analysis += "Method: " + method + "\n\n"
-            
-            # Headers
-            analysis += "Headers:\n"
-            for i, header in enumerate(headers):
-                if i == 0:  # Skip request line
-                    continue
-                analysis += header + "\n"
-                if i > 15:
-                    analysis += "[... more headers ...]\n"
-                    break
-            
-            # Body
-            body_offset = request_info.getBodyOffset()
-            if body_offset < len(request_bytes):
-                body = self._helpers.bytesToString(request_bytes[body_offset:])
-                if len(body) > 3000:
-                    body = body[:3000] + "\n[TRUNCATED]"
-                if body:
-                    analysis += "\nBody:\n" + body + "\n"
-        
-        # Analyze response
-        if response_bytes:
-            response_info = self._helpers.analyzeResponse(response_bytes)
-            analysis += "\n=== RESPONSE ===\n"
-            analysis += "Status: " + str(response_info.getStatusCode()) + "\n"
-            
-            # Response headers
-            resp_headers = response_info.getHeaders()
-            analysis += "\nHeaders:\n"
-            for i, header in enumerate(resp_headers):
-                if i == 0:  # Skip status line
-                    continue
-                analysis += header + "\n"
-                if i > 15:
-                    analysis += "[... more headers ...]\n"
-                    break
-            
-            # Response body
-            resp_body_offset = response_info.getBodyOffset()
-            if resp_body_offset < len(response_bytes):
-                resp_body = self._helpers.bytesToString(response_bytes[resp_body_offset:])
-                if len(resp_body) > 3000:
-                    resp_body = resp_body[:3000] + "\n[TRUNCATED]"
-                if resp_body:
-                    analysis += "\nBody:\n" + resp_body
-        
-        return analysis
+        """Build HTTP analysis text (list-join for O(n) performance)."""
+        request_info = self._helpers.analyzeRequest(service, request_bytes) if request_bytes else None
+        response_info = self._helpers.analyzeResponse(response_bytes) if response_bytes else None
+        return build_http_analysis_text(
+            request_info, response_info, request_bytes, response_bytes,
+            self._helpers.bytesToString
+        )
     
+    _PROMPT_MAP = None  # Built once on first use
+
     def _get_analysis_prompt(self, analysis_type):
-        """Get the appropriate prompt for the analysis type."""
-        from atlas_prompts import AtlasPrompts
-        
-        prompts = {
-            "request": AtlasPrompts.REQUEST_ANALYSIS,
-            "response": AtlasPrompts.RESPONSE_ANALYSIS,
-            "payloads": AtlasPrompts.PAYLOAD_GENERATION,
-            "explain": AtlasPrompts.SELECTION_EXPLANATION
-        }
-        
-        return prompts.get(analysis_type, AtlasPrompts.REQUEST_ANALYSIS)
+        """Get the appropriate prompt for the analysis type (uses class-level map)."""
+        if AtlasAIExtension._PROMPT_MAP is None:
+            AtlasAIExtension._PROMPT_MAP = {
+                "request": AtlasPrompts.REQUEST_ANALYSIS,
+                "response": AtlasPrompts.RESPONSE_ANALYSIS,
+                "payloads": AtlasPrompts.PAYLOAD_GENERATION,
+                "explain": AtlasPrompts.SELECTION_EXPLANATION,
+                "jwt_analysis": AtlasPrompts.JWT_ANALYSIS,
+                "cors_analysis": AtlasPrompts.CORS_ANALYSIS,
+                "idor_detection": AtlasPrompts.IDOR_DETECTION,
+                "oauth_analysis": AtlasPrompts.OAUTH_ANALYSIS,
+                "privilege_escalation": AtlasPrompts.PRIVILEGE_ESCALATION,
+                "configuration_audit": AtlasPrompts.CONFIGURATION_AUDIT,
+                "csp_bypass_analysis": AtlasPrompts.CSP_BYPASS_ANALYSIS,
+                "subdomain_takeover": AtlasPrompts.SUBDOMAIN_TAKEOVER,
+                "cloud_security_analysis": AtlasPrompts.CLOUD_SECURITY_ANALYSIS,
+                "path_confusion_analysis": AtlasPrompts.PATH_CONFUSION_ANALYSIS,
+                "supply_chain_analysis": AtlasPrompts.SUPPLY_CHAIN_ANALYSIS,
+                "sri_integrity_check": AtlasPrompts.SRI_INTEGRITY_CHECK,
+                "cryptographic_analysis": AtlasPrompts.CRYPTOGRAPHIC_ANALYSIS,
+                "padding_oracle_analysis": AtlasPrompts.PADDING_ORACLE_ANALYSIS,
+                "sensitive_data_transit": AtlasPrompts.SENSITIVE_DATA_TRANSIT,
+                "http_parameter_pollution": AtlasPrompts.HTTP_PARAMETER_POLLUTION,
+                "xpath_injection": AtlasPrompts.XPATH_INJECTION,
+                "email_header_injection": AtlasPrompts.EMAIL_HEADER_INJECTION,
+                "ssi_injection": AtlasPrompts.SSI_INJECTION,
+                "format_string_analysis": AtlasPrompts.FORMAT_STRING_ANALYSIS,
+                "http_response_splitting": AtlasPrompts.HTTP_RESPONSE_SPLITTING,
+                "mass_assignment_detection": AtlasPrompts.MASS_ASSIGNMENT_DETECTION,
+                "second_order_injection": AtlasPrompts.SECOND_ORDER_INJECTION,
+                "code_injection_analysis": AtlasPrompts.CODE_INJECTION_ANALYSIS,
+                "business_logic_analysis": AtlasPrompts.BUSINESS_LOGIC_ANALYSIS,
+                "payment_logic_analysis": AtlasPrompts.PAYMENT_LOGIC_ANALYSIS,
+                "file_upload_analysis": AtlasPrompts.FILE_UPLOAD_ANALYSIS,
+                "race_condition_analysis": AtlasPrompts.RACE_CONDITION_ANALYSIS,
+                "authentication_bypass": AtlasPrompts.AUTHENTICATION_BYPASS,
+                "mfa_bypass_analysis": AtlasPrompts.MFA_BYPASS_ANALYSIS,
+                "user_enumeration": AtlasPrompts.USER_ENUMERATION,
+                "credential_analysis": AtlasPrompts.CREDENTIAL_ANALYSIS,
+                "deserialization_deep": AtlasPrompts.DESERIALIZATION_DEEP,
+                "prototype_pollution": AtlasPrompts.PROTOTYPE_POLLUTION,
+                "logging_analysis": AtlasPrompts.LOGGING_ANALYSIS,
+                "error_handling_analysis": AtlasPrompts.ERROR_HANDLING_ANALYSIS,
+                "session_fixation_analysis": AtlasPrompts.SESSION_FIXATION_ANALYSIS,
+                "session_puzzling": AtlasPrompts.SESSION_PUZZLING,
+                "clickjacking_analysis": AtlasPrompts.CLICKJACKING_ANALYSIS,
+                "open_redirect_analysis": AtlasPrompts.OPEN_REDIRECT_ANALYSIS,
+                "html_injection_analysis": AtlasPrompts.HTML_INJECTION_ANALYSIS,
+                "css_injection_analysis": AtlasPrompts.CSS_INJECTION_ANALYSIS,
+                "browser_storage_analysis": AtlasPrompts.BROWSER_STORAGE_ANALYSIS,
+                "reverse_tabnabbing": AtlasPrompts.REVERSE_TABNABBING,
+                "web_messaging_analysis": AtlasPrompts.WEB_MESSAGING_ANALYSIS,
+                "api_security_analysis": AtlasPrompts.API_SECURITY_ANALYSIS,
+                "graphql_analysis": AtlasPrompts.GRAPHQL_ANALYSIS,
+                "websocket_analysis": AtlasPrompts.WEBSOCKET_ANALYSIS,
+                "recon_fingerprint": AtlasPrompts.RECON_FINGERPRINT,
+            }
+        return AtlasAIExtension._PROMPT_MAP.get(analysis_type, AtlasPrompts.REQUEST_ANALYSIS)
     
     def _format_analysis_result(self, ai_response, service, analysis_type):
-        """Format the analysis result."""
-        url = "Unknown"
-        if service:
-            try:
-                url = str(service.getProtocol()) + "://" + str(service.getHost())
-                if service.getPort() not in [80, 443]:
-                    url += ":" + str(service.getPort())
-            except:
-                pass
-        
-        result = "ATLAS AI SECURITY ANALYSIS\n" + "=" * 60 + "\n"
-        result += "Target: " + url + "\n"
-        result += "Analysis Type: " + analysis_type.title() + "\n"
-        result += "Time: " + time.strftime("%Y-%m-%d %H:%M:%S") + "\n"
-        result += "=" * 60 + "\n\n"
-        result += ai_response
-        
-        return result
+        """Format the analysis result (list-join for O(n) performance)."""
+        return format_analysis_result_text(ai_response, service, analysis_type)
     
     def analyze_in_tab(self, invocation, analysis_type):
         """Trigger analysis to show in the Atlas AI tab."""
@@ -476,22 +466,67 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
             'service': service
         }
         
-        # Perform analysis immediately in the main analysis tab
         def perform_analysis():
             try:
                 result = self.analyze_message(request, response, service, analysis_type)
-                SwingUtilities.invokeLater(lambda: self._ui_builder.show_in_analysis_panel(result))
-                SwingUtilities.invokeLater(lambda: self._tabbed_pane.setSelectedIndex(1))  # Switch to analysis tab
+                def update_ui():
+                    self._ui_builder.show_in_analysis_panel(result)
+                    self._tabbed_pane.setSelectedIndex(1)
+                SwingUtilities.invokeLater(update_ui)
             except Exception as e:
                 self._stderr.println("[Atlas AI] Error in analyze_in_tab: " + str(e))
         
-        # Run analysis in background thread
-        thread = threading.Thread(target=perform_analysis)
-        thread.daemon = True
-        thread.start()
-        
-        # Log notification
+        self.submit_task(perform_analysis)
         self._log_to_ui("Analysis in progress. Check the Atlas AI Analysis tab.")
+    
+    def custom_analysis(self, invocation):
+        """Run a user-defined analysis instruction on the selected HTTP message (e.g. try to detect SQL blind injection)."""
+        messages = invocation.getSelectedMessages()
+        if not messages:
+            return
+        if not self._current_adapter:
+            self._log_to_ui("Atlas AI not configured. Please configure API settings.")
+            return
+        
+        instruction = JOptionPane.showInputDialog(
+            self._main_panel,
+            "Enter your custom analysis instruction (e.g. try to detect SQL blind injection):",
+            "Atlas AI: Custom analysis",
+            JOptionPane.QUESTION_MESSAGE
+        )
+        if not instruction or not str(instruction).strip():
+            return
+        
+        message = messages[0]
+        request = message.getRequest()
+        response = message.getResponse()
+        service = message.getHttpService()
+        
+        def perform_custom():
+            try:
+                analysis = self._build_http_analysis(request, response, service)
+                user_message = (
+                    "Perform the following security analysis on the HTTP context below. "
+                    "Follow the user instruction precisely.\n\nUser instruction: "
+                    + str(instruction).strip()
+                    + "\n\n=== HTTP CONTEXT ===\n"
+                    + analysis
+                )
+                ai_response = self._current_adapter.send_message(user_message)
+                result = self._format_analysis_result(ai_response, service, "custom")
+                def update_ui():
+                    self._ui_builder.show_in_analysis_panel(result)
+                    self._tabbed_pane.setSelectedIndex(1)
+                SwingUtilities.invokeLater(update_ui)
+            except Exception as e:
+                self._stderr.println("[Atlas AI] Custom analysis error: " + str(e))
+                def show_error_ui():
+                    self._ui_builder.show_in_analysis_panel("Error during custom analysis: " + str(e))
+                    self._tabbed_pane.setSelectedIndex(1)
+                SwingUtilities.invokeLater(show_error_ui)
+        
+        self.submit_task(perform_custom)
+        self._log_to_ui("Custom analysis in progress. Check the Atlas AI Analysis tab.")
     
     def explain_selection(self, invocation):
         """Explain the selected text."""
@@ -536,16 +571,14 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
                     result += "\n[... truncated ...]"
                 result += "\n\n" + "=" * 60 + "\n\n"
                 result += response
-                
-                SwingUtilities.invokeLater(lambda: self._ui_builder.show_in_analysis_panel(result))
-                SwingUtilities.invokeLater(lambda: self._tabbed_pane.setSelectedIndex(1))  # Switch to analysis tab
+                def update_ui():
+                    self._ui_builder.show_in_analysis_panel(result)
+                    self._tabbed_pane.setSelectedIndex(1)
+                SwingUtilities.invokeLater(update_ui)
             except Exception as e:
                 self._stderr.println("[Atlas AI] Selection analysis error: " + str(e))
         
-        # Run analysis in background
-        thread = threading.Thread(target=analyze_selection)
-        thread.daemon = True
-        thread.start()
+        self.submit_task(analyze_selection)
     
     def analyze_scanner_finding(self, invocation):
         """Analyze and explain a scanner finding."""
@@ -623,9 +656,7 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
             except Exception as e:
                 SwingUtilities.invokeLater(lambda: self._ui_builder.append_to_chat("ERROR: " + str(e) + "\n\n"))
         
-        thread = threading.Thread(target=send)
-        thread.daemon = True
-        thread.start()
+        self.submit_task(send)
     
     def _log_to_ui(self, message):
         """Log message to UI."""
@@ -676,8 +707,9 @@ class AtlasAIExtension(IBurpExtender, ITab, IContextMenuFactory, IMessageEditorT
         return None
     
     def clear_response_cache(self):
-        """Clear the AI response cache."""
-        self._response_cache = {}
+        """Clear the AI response cache (thread-safe)."""
+        with self._cache_lock:
+            self._response_cache.clear()
         self._log_to_ui("Response cache cleared.")
     
     def get_pending_exploitation_request(self):

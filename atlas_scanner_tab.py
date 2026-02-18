@@ -156,9 +156,7 @@ REMEDIATION:
             except Exception as e:
                 SwingUtilities.invokeLater(lambda: self.show_result("Error during analysis: " + str(e)))
         
-        thread = threading.Thread(target=analyze)
-        thread.daemon = True
-        thread.start()
+        self.extension.submit_task(analyze)
     
     def _get_issue_summary(self):
         """Get a brief summary of the issue."""

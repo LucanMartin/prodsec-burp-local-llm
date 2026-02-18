@@ -129,9 +129,7 @@ Text: """ + selected_text
             finally:
                 self.analyzing = False
         
-        thread = threading.Thread(target=analyze)
-        thread.daemon = True
-        thread.start()
+        self.extension.submit_task(analyze)
     
     def getMessage(self):
         """Return the currently displayed message."""
@@ -168,6 +166,4 @@ Text: """ + selected_text
             finally:
                 self.analyzing = False
         
-        thread = threading.Thread(target=analyze)
-        thread.daemon = True
-        thread.start()
+        self.extension.submit_task(analyze)

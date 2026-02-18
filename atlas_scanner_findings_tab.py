@@ -13,6 +13,9 @@ import threading
 import time
 from datetime import datetime
 
+from atlas_util import finding_dedup_key, build_issue_details_text
+from atlas_prompts import AtlasPrompts
+
 class AtlasScannerFindingsTab:
     """Dedicated tab for scanner findings AI analysis in the main Atlas AI extension."""
     
@@ -21,8 +24,10 @@ class AtlasScannerFindingsTab:
         self._stdout = extension.get_stdout()
         self._stderr = extension.get_stderr()
         
-        # Scanner findings storage
+        # Scanner findings storage (list) + O(1) dedup index (set) + key -> row index for status updates
         self._scanner_findings = []
+        self._findings_index = set()
+        self._finding_key_to_row = {}
         self._findings_lock = threading.Lock()
         
         # UI Components
@@ -258,22 +263,21 @@ class AtlasScannerFindingsTab:
         return panel
     
     def add_scanner_finding(self, issue):
-        """Add a scanner finding to the tab."""
+        """Add a scanner finding to the tab. O(1) dedup via hash-set index."""
         try:
             if not issue:
                 return
             
+            key = finding_dedup_key(issue)
+            if key[0] is None:
+                return
+            
             with self._findings_lock:
-                # Check if already exists
-                for finding in self._scanner_findings:
-                    try:
-                        if (finding.getUrl() == issue.getUrl() and 
-                            finding.getIssueName() == issue.getIssueName()):
-                            return  # Already exists
-                    except:
-                        continue  # Skip comparison if methods fail
-                
+                if key in self._findings_index:
+                    return
+                self._findings_index.add(key)
                 self._scanner_findings.append(issue)
+                self._finding_key_to_row[key] = len(self._scanner_findings) - 1
             
             # Update UI on EDT
             SwingUtilities.invokeLater(lambda: self._add_finding_to_table(issue))
@@ -402,8 +406,6 @@ class AtlasScannerFindingsTab:
         
         def analyze():
             try:
-                from atlas_prompts import AtlasPrompts
-                
                 # Build issue text
                 issue_text = self._build_issue_details(current_issue)
                 
@@ -417,14 +419,7 @@ class AtlasScannerFindingsTab:
                 
                 # Use the scanner finding analysis prompt
                 try:
-                    # Debug: Let's see what we're working with
-                    self.extension.get_stderr().println("[Atlas AI Debug] SCANNER_FINDING_ANALYSIS type: " + str(type(AtlasPrompts.SCANNER_FINDING_ANALYSIS)))
-                    self.extension.get_stderr().println("[Atlas AI Debug] issue_text length: " + str(len(issue_text)))
-                    self.extension.get_stderr().println("[Atlas AI Debug] First 100 chars of issue_text: " + repr(issue_text[:100]))
-                    
-                    # Try direct string concatenation as a workaround
                     prompt = AtlasPrompts.SCANNER_FINDING_ANALYSIS.replace("{issue_text}", issue_text)
-                    
                 except Exception as format_error:
                     self.extension.get_stderr().println("[Atlas AI Debug] Format error details: " + repr(format_error))
                     self.extension.get_stderr().println("[Atlas AI Debug] Format error type: " + str(type(format_error)))
@@ -441,8 +436,10 @@ class AtlasScannerFindingsTab:
                 result += "=" * 60 + "\n\n"
                 result += response
                 
-                SwingUtilities.invokeLater(lambda: self._show_analysis_result(result))
-                SwingUtilities.invokeLater(lambda: self._update_finding_status(current_issue, "Analyzed"))
+                def update_ui():
+                    self._show_analysis_result(result)
+                    self._update_finding_status(current_issue, "Analyzed")
+                SwingUtilities.invokeLater(update_ui)
                 
             except Exception as e:
                 import traceback
@@ -451,14 +448,14 @@ class AtlasScannerFindingsTab:
                 full_error = traceback.format_exc()
                 self.extension.get_stderr().println("[Atlas AI] " + error_msg)
                 self.extension.get_stderr().println("[Atlas AI] Full traceback:\n" + full_error)
-                SwingUtilities.invokeLater(lambda: self._show_error(error_msg))
-                SwingUtilities.invokeLater(lambda: self._update_finding_status(current_issue, "Error"))
+                def error_ui():
+                    self._show_error(error_msg)
+                    self._update_finding_status(current_issue, "Error")
+                SwingUtilities.invokeLater(error_ui)
             finally:
                 SwingUtilities.invokeLater(lambda: self._analyze_btn.setEnabled(True))
         
-        thread = threading.Thread(target=analyze)
-        thread.daemon = True
-        thread.start()
+        self.extension.submit_task(analyze)
     
     def _suggest_exploitation(self):
         """Suggest exploitation vectors for the selected finding."""
@@ -484,8 +481,6 @@ class AtlasScannerFindingsTab:
         
         def exploit():
             try:
-                from atlas_prompts import AtlasPrompts
-                
                 # Build issue text
                 issue_text = self._build_issue_details(current_issue)
                 
@@ -499,14 +494,7 @@ class AtlasScannerFindingsTab:
                 
                 # Use the exploitation vectors prompt
                 try:
-                    # Debug: Let's see what we're working with
-                    self.extension.get_stderr().println("[Atlas AI Debug] SCANNER_EXPLOITATION_VECTORS type: " + str(type(AtlasPrompts.SCANNER_EXPLOITATION_VECTORS)))
-                    self.extension.get_stderr().println("[Atlas AI Debug] issue_text length: " + str(len(issue_text)))
-                    self.extension.get_stderr().println("[Atlas AI Debug] First 100 chars of issue_text: " + repr(issue_text[:100]))
-                    
-                    # Try direct string concatenation as a workaround
                     prompt = AtlasPrompts.SCANNER_EXPLOITATION_VECTORS.replace("{issue_text}", issue_text)
-                    
                 except Exception as format_error:
                     self.extension.get_stderr().println("[Atlas AI Debug] Format error details: " + repr(format_error))
                     self.extension.get_stderr().println("[Atlas AI Debug] Format error type: " + str(type(format_error)))
@@ -523,8 +511,10 @@ class AtlasScannerFindingsTab:
                 result += "=" * 60 + "\n\n"
                 result += response
                 
-                SwingUtilities.invokeLater(lambda: self._show_exploitation_result(result))
-                SwingUtilities.invokeLater(lambda: self._update_finding_status(current_issue, "Exploited"))
+                def update_ui():
+                    self._show_exploitation_result(result)
+                    self._update_finding_status(current_issue, "Exploited")
+                SwingUtilities.invokeLater(update_ui)
                 
             except Exception as e:
                 import traceback
@@ -533,62 +523,19 @@ class AtlasScannerFindingsTab:
                 full_error = traceback.format_exc()
                 self.extension.get_stderr().println("[Atlas AI] " + error_msg)
                 self.extension.get_stderr().println("[Atlas AI] Full traceback:\n" + full_error)
-                SwingUtilities.invokeLater(lambda: self._show_error(error_msg))
-                SwingUtilities.invokeLater(lambda: self._update_finding_status(current_issue, "Error"))
+                def error_ui():
+                    self._show_error(error_msg)
+                    self._update_finding_status(current_issue, "Error")
+                SwingUtilities.invokeLater(error_ui)
             finally:
                 SwingUtilities.invokeLater(lambda: self._exploit_btn.setEnabled(True))
         
-        thread = threading.Thread(target=exploit)
-        thread.daemon = True
-        thread.start()
+        self.extension.submit_task(exploit)
     
     def _build_issue_details(self, issue):
-        """Build detailed issue text for prompts."""
+        """Build detailed issue text for prompts (list-join for O(n) performance)."""
         try:
-            text = "Issue: " + (issue.getIssueName() if issue.getIssueName() else "Unknown") + "\n"
-            text += "URL: " + (str(issue.getUrl()) if issue.getUrl() else "Unknown") + "\n"
-            text += "Severity: " + (issue.getSeverity() if issue.getSeverity() else "Unknown") + "\n"
-            text += "Confidence: " + (issue.getConfidence() if issue.getConfidence() else "Unknown") + "\n\n"
-            
-            if issue.getIssueDetail():
-                text += "Scanner Details:\n" + issue.getIssueDetail() + "\n\n"
-            
-            if issue.getIssueBackground():
-                text += "Background:\n" + issue.getIssueBackground() + "\n\n"
-            
-            # Include request/response if available
-            try:
-                messages = issue.getHttpMessages()
-                if messages and len(messages) > 0:
-                    message = messages[0]
-                    
-                    try:
-                        request = message.getRequest()
-                        if request and len(request) > 0:
-                            text += "Sample Request:\n"
-                            request_bytes = request[:min(1000, len(request))]
-                            text += self.extension.get_helpers().bytesToString(request_bytes)
-                            if len(request) > 1000:
-                                text += "\n[... truncated ...]\n"
-                            text += "\n\n"
-                    except Exception as e:
-                        text += "Request: Error reading request data\n\n"
-                    
-                    try:
-                        response = message.getResponse()
-                        if response and len(response) > 0:
-                            text += "Sample Response:\n"
-                            response_bytes = response[:min(1000, len(response))]
-                            text += self.extension.get_helpers().bytesToString(response_bytes)
-                            if len(response) > 1000:
-                                text += "\n[... truncated ...]\n"
-                            text += "\n\n"
-                    except Exception as e:
-                        text += "Response: Error reading response data\n\n"
-            except Exception as e:
-                text += "HTTP Messages: Error accessing messages\n\n"
-            
-            return text
+            return build_issue_details_text(issue, self.extension.get_helpers().bytesToString)
         except Exception as e:
             return "Error building issue details: " + str(e)
     
@@ -615,17 +562,11 @@ class AtlasScannerFindingsTab:
         self._exploit_btn.setEnabled(True)
     
     def _update_finding_status(self, issue, status):
-        """Update the status of a finding in the table."""
+        """Update the status of a finding in the table. O(1) via key -> row index."""
         with self._findings_lock:
             try:
-                # Find the issue in our findings list
-                issue_index = -1
-                for i, finding in enumerate(self._scanner_findings):
-                    if finding == issue:
-                        issue_index = i
-                        break
-                
-                # Update table if issue found and index is valid
+                key = finding_dedup_key(issue)
+                issue_index = self._finding_key_to_row.get(key, -1)
                 if issue_index >= 0 and issue_index < self._findings_table_model.getRowCount():
                     self._findings_table_model.setValueAt(status, issue_index, 5)
             except Exception as e:
@@ -659,6 +600,8 @@ class AtlasScannerFindingsTab:
         """Clear all findings from the table."""
         with self._findings_lock:
             self._scanner_findings = []
+            self._findings_index = set()
+            self._finding_key_to_row = {}
             self._findings_table_model.setRowCount(0)
             self._selected_issue = None
             self._clear_analysis_tabs()

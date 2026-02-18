@@ -100,6 +100,14 @@ Atlas AI Pro prioritizes your data privacy by supporting completely local AI mod
 2. Select **Atlas AI: Generate Attack Vectors**
 3. Receive advanced payloads across multiple attack categories
 
+#### Custom analysis (e.g. "try to detect SQL blind injection")
+1. Right-click an **HTTP request or response** in Burp (e.g. in **Proxy > HTTP history**, or in the **Request** / **Response** tab of a message, or in **Target > Site map** on a request).
+2. Select **Atlas AI: Custom analysis**
+3. In the dialog, enter your instruction (e.g. *try to detect SQL blind injection in my application*) and click OK
+4. Results appear in the **Atlas AI Analysis** tab
+
+**If you don't see "Atlas AI: Custom analysis" in the menu:** Reload the extension after updating the code (Extender > Extensions > select Atlas AI Pro > Remove, then Add again and choose `atlas_ai.py`). Ensure all `.py` files are in the same folder as `atlas_ai.py`. The menu appears only when right-clicking on an HTTP message (Proxy history, message editor, or Site map), not when right-clicking only on scanner issues.
+
 #### Selection Explanation
 1. Highlight any text in Burp Suite
 2. Right-click and select **Atlas AI: Explain Selection**

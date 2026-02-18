@@ -4,6 +4,8 @@
 import json
 import base64
 
+from atlas_prompts import AtlasPrompts
+
 class BaseAdapter(object):
     """Base adapter for AI backends."""
     
@@ -37,8 +39,6 @@ class OpenAIAdapter(BaseAdapter):
         """Send message to OpenAI using Burp's HTTP client."""
         if not self._callbacks:
             raise Exception("Burp callbacks not set. Call set_burp_callbacks() first.")
-        
-        from atlas_prompts import AtlasPrompts
         
         messages = [
             {
@@ -212,8 +212,6 @@ class LocalLLMAdapter(BaseAdapter):
         """Send message to Local LLM using Burp's HTTP client."""
         if not self._callbacks:
             raise Exception("Burp callbacks not set. Call set_burp_callbacks() first.")
-        
-        from atlas_prompts import AtlasPrompts
         
         messages = [
             {
